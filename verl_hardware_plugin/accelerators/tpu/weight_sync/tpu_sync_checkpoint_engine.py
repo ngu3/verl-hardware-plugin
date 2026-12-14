@@ -48,6 +48,7 @@ from verl_hardware_plugin.accelerators.tpu.device_api import tpu_synchronize
 from verl_hardware_plugin.accelerators.tpu.engines.weight_export import TrainerWeights
 from verl_hardware_plugin.accelerators.tpu.options import TPU_SYNC_DEFAULT_PARALLELISM, get_tpu_sync_options
 from verl_hardware_plugin.accelerators.tpu.profilers import timeline
+from verl_hardware_plugin.accelerators.tpu.rollout.keep_kv_errors import KeepKVUnsupportedError
 from verl_hardware_plugin.accelerators.tpu.weight_sync import tpu_sync_api
 from verl_hardware_plugin.accelerators.tpu.weight_sync.tpu_sync_parity import (
     post_trainer_stats,
@@ -900,6 +901,8 @@ async def update_tpu_sync_weights(manager: Any, global_steps: Optional[int] = No
     """
     backend = manager.backend or TPU_SYNC_BACKEND
     options = get_tpu_sync_options(_tpu_sync_engine_kwargs(manager.config, backend), backend)
+    # Configuration errors fail here, before the controller starts or the trainer exports anything.
+    _check_salt_and_keep_kv(manager, options, global_steps)
     controller = _get_or_start_controller(manager)
 
     # A sync finishing in the background must be done before this one binds new weights: the trainer's host
@@ -1071,30 +1074,171 @@ async def _quiesce_rollout(manager: Any, global_steps: Optional[int], keep_kv: b
                 global_steps,
             )
         except Exception as e:
+            if _salt_mode(manager):
+                # Under "salt" the weights must not change while an old-salt request may still be admitted. A single
+                # replica that fails the abort is dropped from the sync and from request routing instead
+                # (_drop_replicas, which raises under "salt" when the routing removal fails or cannot be confirmed);
+                # this is reached when the remaining replicas cannot continue.
+                raise
             logger.warning(f"Failed to abort replicas at step {global_steps}: {e}")
     return time.perf_counter() - t0
 
 
-async def _pause_keeping_kv(manager: Any, global_steps: Optional[int]) -> bool:
-    """Pauses every live replica with ``pause_generation_keep_kv``; returns whether all of them paused.
+def _truthy(value: Any) -> bool:
+    """A Hydra/CLI flag value as a bool (``"false"``, ``"0"`` and ``""`` are False)."""
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "no", "off")
+    return bool(value)
 
-    A replica that cannot (no such method, or vLLM older than 0.32) is not dropped: the caller aborts instead, which
-    also covers the replicas that did pause (an abort on a paused engine aborts its frozen requests).
+
+def _effective_prefix_caching(config: Any) -> bool:
+    """Whether vLLM serves with prefix caching for this rollout config.
+
+    ``vLLMHttpServer`` passes ``enable_prefix_caching`` and then merges ``engine_kwargs.vllm`` over it, so an
+    ``enable_prefix_caching`` or ``no_enable_prefix_caching`` there wins (``None`` drops the key). An unset (or
+    ``None``) ``enable_prefix_caching`` leaves vLLM's own default, which is on in the v1 engine.
+    """
+    configured = getattr(config, "enable_prefix_caching", None)
+    enabled = True if configured is None else _truthy(configured)
+    engine_kwargs = getattr(config, "engine_kwargs", None) or {}
+    vllm_kwargs = (engine_kwargs.get("vllm") if hasattr(engine_kwargs, "get") else None) or {}
+    for key, value in vllm_kwargs.items():
+        if value is None:
+            continue
+        name = str(key).replace("-", "_")
+        if name == "enable_prefix_caching":
+            enabled = _truthy(value)
+        elif name == "no_enable_prefix_caching" and _truthy(value):
+            enabled = False
+    return enabled
+
+
+def _salted(config: Any) -> bool:
+    return getattr(config, "external_kv_cache_invalidation", "reset") == "salt"
+
+
+def _rollout_replicas(manager: Any) -> list:
+    """``manager.replicas``; raises if the manager exposes none, so the guards below never pass vacuously."""
+    replicas = getattr(manager, "replicas", None)
+    if replicas is None:
+        raise ValueError("tpu-sync needs the checkpoint engine manager's rollout replicas (manager.replicas is None)")
+    return replicas
+
+
+def _salt_mode(manager: Any) -> bool:
+    """Whether any rollout replica salts its requests by weight version."""
+    return any(_salted(getattr(replica, "config", None)) for replica in _rollout_replicas(manager))
+
+
+def _check_salt_and_keep_kv(manager: Any, options: Any, global_steps: Optional[int]) -> None:
+    """Refuses configurations under which the rollout would serve KV computed by older weights.
+
+    * ``external_kv_cache_invalidation="salt"`` keys requests by ``global_steps``, so every weight update needs
+      one (as verl's ``CheckpointEngineManager.update_weights`` requires).
+    * ``keep_kv_across_sync`` does not clear the prefix cache. Under the default ``"reset"``, verl salts no request
+      and relies on clearing the cache at every weight update instead, so requests started after a sync would reuse
+      prefix KV that older weights computed (hot prefixes such as a shared system prompt are rarely evicted).
+      ``"salt"`` isolates the old blocks: the kept requests keep their own KV, and new requests miss the old
+      prefixes.
+
+    Raises:
+        ValueError: ``global_steps`` is None under ``"salt"``, or ``keep_kv_across_sync`` is on while a replica
+            serves with prefix caching and ``external_kv_cache_invalidation`` is not ``"salt"``.
+    """
+    if global_steps is None and _salt_mode(manager):
+        raise ValueError("external_kv_cache_invalidation='salt' requires global_steps on every weight update")
+    if not options.keep_kv_across_sync:
+        return
+    for replica in _rollout_replicas(manager):
+        config = getattr(replica, "config", None)
+        if config is None or not _effective_prefix_caching(config) or _salted(config):
+            continue
+        raise ValueError(
+            "tpu-sync keep_kv_across_sync keeps the prefix cache across weight syncs, so it needs "
+            "actor_rollout_ref.rollout.external_kv_cache_invalidation=salt when prefix caching is on; otherwise "
+            "requests started after a sync reuse prefix KV computed by older weights. Set the salt, or turn "
+            "prefix caching off."
+        )
+
+
+def _caused_by(error: BaseException, kind: type) -> bool:
+    """Whether ``error`` is, or was raised from, ``kind`` (Ray re-raises remote errors as subclasses of the cause)."""
+    seen = set()
+    current: Optional[BaseException] = error
+    while current is not None and id(current) not in seen:
+        if isinstance(current, kind):
+            return True
+        seen.add(id(current))
+        current = getattr(current, "cause", None) or current.__cause__
+    return False
+
+
+async def _pause_keeping_kv(manager: Any, global_steps: Optional[int]) -> bool:
+    """Pauses every live replica with ``pause_generation_keep_kv``; returns whether the rollout stayed in keep mode.
+
+    Each replica's result is classified on its own (each call bounded by ``TPU_SYNC_REPLICA_RPC_TIMEOUT_S``):
+
+    * A replica that cannot keep (no such method, vLLM older than 0.32, or a verl without the submission gate) makes
+      the whole rollout abort instead (returns False); the abort also covers the replicas that did pause (an abort on a
+      paused engine aborts its frozen requests).
+    * Any other failure (a dead actor, an RPC timeout, or a gate timeout under ``"salt"``): under
+      ``external_kv_cache_invalidation="salt"`` the failing replicas are dropped from the sync and from request
+      routing, as the abort path does, and the rest stay paused in keep mode. A dropped replica keeps its old weights
+      and its old salt, so it is consistent on its own as long as it leaves routing (``_drop_replicas`` fails closed
+      when that cannot be confirmed). Under ``"reset"`` the rollout aborts instead, as before.
     """
     live = _live_replicas(manager)
-    try:
-        kept = await asyncio.wait_for(
-            asyncio.gather(*[replica.pause_generation_keep_kv() for _, replica in live]),
-            timeout=TPU_SYNC_REPLICA_RPC_TIMEOUT_S,
-        )
-    except Exception as e:
+
+    async def pause_one(replica: Any) -> int:
+        # Awaited inside the coroutine so an error raised while issuing the call counts as that replica failing too.
+        return await replica.pause_generation_keep_kv()
+
+    results = await asyncio.gather(
+        *[asyncio.wait_for(pause_one(replica), timeout=TPU_SYNC_REPLICA_RPC_TIMEOUT_S) for _, replica in live],
+        return_exceptions=True,
+    )
+    kept, paused, unsupported, failed = 0, [], [], []
+    for (index, replica), result in zip(live, results, strict=True):
+        if not isinstance(result, BaseException):
+            kept += result
+            paused.append(replica)
+        elif isinstance(result, AttributeError) or _caused_by(result, KeepKVUnsupportedError):
+            unsupported.append(result)
+        else:
+            failed.append((index, replica, result))
+    if unsupported or (failed and not _salt_mode(manager)):
+        first = (unsupported or [failed[0][2]])[0]
         logger.warning(
             f"[TPU-SYNC] Step {global_steps}: keep_kv_across_sync could not pause the rollout "
-            f"({type(e).__name__}: {e}); aborting the in-flight requests instead"
+            f"({type(first).__name__}: {first}); aborting the in-flight requests instead"
         )
         return False
-    logger.info(f"[TPU-SYNC] Step {global_steps}: paused the rollout keeping {sum(kept)} requests and their KV cache")
+    if failed:
+        try:
+            await _drop_replicas(manager, failed, "pause_generation_keep_kv", global_steps)
+        except BaseException:
+            # The sync stops; do not leave the replicas that did pause frozen behind a closed gate.
+            await _resume_after_failed_keep_pause(paused, global_steps)
+            raise
+    logger.info(f"[TPU-SYNC] Step {global_steps}: paused the rollout keeping {kept} requests and their KV cache")
     return True
+
+
+async def _resume_after_failed_keep_pause(replicas: list, global_steps: Optional[int]) -> None:
+    """Best-effort ``resume_generation`` on replicas that paused in keep mode before the sync stopped."""
+    results = await asyncio.gather(
+        *[
+            asyncio.wait_for(replica.resume_generation(), timeout=TPU_SYNC_REPLICA_RPC_TIMEOUT_S)
+            for replica in replicas
+        ],
+        return_exceptions=True,
+    )
+    for replica, result in zip(replicas, results, strict=True):
+        if isinstance(result, BaseException):
+            logger.warning(
+                f"[TPU-SYNC] Step {global_steps}: could not resume rollout replica {_replica_rank(replica, 0)} "
+                f"after the failed keep pause ({type(result).__name__}: {result})"
+            )
 
 
 async def _finish_tpu_sync(
@@ -1237,8 +1381,11 @@ async def _finish_tpu_sync(
     # Tag new generations with this weight version (the trajectory staleness metrics read it), as the other
     # checkpoint backends do once the new weights are loaded. abort_replicas() already reset the prefix
     # cache, and no request has run since. Generations that finished before the pause ran on the previous
-    # weights and keep the previous tag. With keep_kv_across_sync the requests kept across the pause also get
-    # this tag when they finish, although the tokens they generated before it came from the previous weights.
+    # weights and keep the previous tag. With keep_kv_across_sync the prefix cache is kept, isolated per weight
+    # version by the cache salt (_check_salt_and_keep_kv), and requests that arrived during the pause are
+    # parked at the submission gate until the resume, so they are salted and tagged with this version. The
+    # requests kept across the pause also get this tag when they finish, although the tokens they generated
+    # before it came from the previous weights.
     t_finalize_start = time.perf_counter()
     if global_steps is not None:
         await _call_live_replicas(
@@ -1414,13 +1561,21 @@ async def _drop_replicas(manager: Any, failed: list[tuple[int, Any, BaseExceptio
             f"{what} ({type(err).__name__}: {err}); dropping it from the weight sync and from request routing for the "
             f"rest of the run ({len(dead)}/{len(manager.replicas)} replicas dropped)"
         )
+    unrouted = set(keys)
     for addresses, balancer in _rollout_load_balancers():
         gone = [key for key in keys if key in addresses]
         if not gone:
             continue
+        unrouted.difference_update(gone)
         try:
             await asyncio.wait_for(balancer.remove_servers.remote(gone), timeout=60)
         except Exception as e:
+            if _salt_mode(manager):
+                # A dropped replica keeps its old weights; under "salt" it must not keep receiving requests.
+                raise RuntimeError(
+                    f"[TPU-SYNC] Step {global_steps}: could not remove dropped replicas {gone} from the rollout "
+                    f"load balancer under external_kv_cache_invalidation='salt': {e}"
+                ) from e
             logger.warning(f"[TPU-SYNC] Failed to remove {gone} from the rollout load balancer: {e}")
     if len(dead) >= len(manager.replicas):
         first_error = failed[0][2]
@@ -1428,6 +1583,13 @@ async def _drop_replicas(manager: Any, failed: list[tuple[int, Any, BaseExceptio
             f"[TPU-SYNC] Step {global_steps}: every rollout replica failed {what}; cannot continue "
             f"(first error: {type(first_error).__name__}: {first_error})"
         ) from first_error
+    if unrouted and _salt_mode(manager):
+        # E.g. a verl whose LLMServerManager runs as a Ray actor: the balancer is not in this process, so nothing
+        # confirms that the dropped replicas (still on their old weights) stopped receiving requests.
+        raise RuntimeError(
+            f"[TPU-SYNC] Step {global_steps}: dropped replicas {sorted(unrouted)} were not found in any rollout load "
+            "balancer in this process; under external_kv_cache_invalidation='salt' they must leave request routing"
+        )
 
 
 async def _call_live_replicas(manager: Any, what: str, call, global_steps) -> list[tuple[int, Any]]:
