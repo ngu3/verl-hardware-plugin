@@ -41,6 +41,10 @@ for _mod_name in ("uvicorn", "fastapi"):
 import verl.checkpoint_engine.base as ckpt_base  # noqa: E402
 from verl_hardware_plugin.accelerators.tpu import device_api  # noqa: E402
 from verl_hardware_plugin.accelerators.tpu.engines.weight_export import TrainerWeights  # noqa: E402
+from verl_hardware_plugin.accelerators.tpu.rollout.keep_kv_errors import (  # noqa: E402
+    KeepKVUnsupportedError,
+    SubmissionGateTimeoutError,
+)
 from verl_hardware_plugin.accelerators.tpu.weight_sync import (  # noqa: E402
     tpu_sync_checkpoint_engine as tpu_sync_engine,
 )
@@ -1943,6 +1947,185 @@ def test_keep_kv_across_sync_falls_back_to_abort(fake_tpu_sync, worker_ext, has_
     assert tpu_sync_engine._live_replicas(manager) == list(enumerate(manager.replicas))
 
 
+def _rollout_config(prefix_caching=True, invalidation="reset", vllm_kwargs=None):
+    return SimpleNamespace(
+        enable_prefix_caching=prefix_caching,
+        external_kv_cache_invalidation=invalidation,
+        engine_kwargs={"vllm": vllm_kwargs or {}},
+    )
+
+
+@pytest.mark.parametrize(
+    "prefix_caching,invalidation,vllm_kwargs,refused",
+    [
+        (True, "reset", None, True),
+        (True, "salt", None, False),
+        (False, "reset", None, False),
+        # engine_kwargs.vllm is merged over enable_prefix_caching when the server builds vLLM's arguments.
+        (True, "reset", {"no_enable_prefix_caching": True}, False),
+        (True, "reset", {"no_enable_prefix_caching": None}, True),
+        (False, "reset", {"enable_prefix_caching": True}, True),
+        (False, "reset", {"enable-prefix-caching": "true"}, True),
+    ],
+)
+@pytest.mark.parametrize("global_steps", [0, 1])
+def test_keep_kv_across_sync_needs_salt_with_prefix_caching(
+    fake_tpu_sync, worker_ext, prefix_caching, invalidation, vllm_kwargs, refused, global_steps
+):
+    """The keep pause keeps the prefix cache, so an unsalted one would serve old-weight prefix KV to requests started
+    after the sync. The sync refuses that configuration before the trainer exports anything, from the step-0 sync."""
+
+    async def pause(events):
+        events.append("pause_keep_kv")
+        return 0
+
+    manager, events = _keep_kv_setup(worker_ext, pause)
+    manager.replicas[0].config = _rollout_config(prefix_caching, invalidation, vllm_kwargs)
+    if refused:
+        with pytest.raises(ValueError, match="external_kv_cache_invalidation=salt"):
+            asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=global_steps))
+        assert "update_weights" not in events and "install_tpu_sync_weights" not in events
+    else:
+        asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=global_steps))
+        assert "install_tpu_sync_weights" in events
+
+
+def test_salt_requires_global_steps(fake_tpu_sync, worker_ext):
+    """Requests are salted by global_steps; a sync without one would leave every salt at the same value."""
+    manager, events = _keep_kv_setup(worker_ext)
+    manager.replicas[0].config = _rollout_config(invalidation="salt")
+    with pytest.raises(ValueError, match="requires global_steps"):
+        asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=None))
+    assert "update_weights" not in events
+
+
+@pytest.mark.parametrize("invalidation", ["salt", "reset"])
+def test_keep_kv_gate_timeout(fake_tpu_sync, worker_ext, invalidation):
+    """A gate-barrier timeout is not "keep mode unsupported". Under "salt" the replica is dropped (with one replica,
+    none is left and the sync stops); under "reset" (where the server only warns) the rollout aborts instead."""
+
+    async def pause(events):
+        events.append("pause_keep_kv")
+        raise SubmissionGateTimeoutError("Submission gate barrier timed out with 1 admission(s) in flight")
+
+    manager, events = _keep_kv_setup(worker_ext, pause)
+    # Prefix caching off under "reset", so the keep-KV configuration guard lets the sync reach the pause.
+    manager.replicas[0].config = _rollout_config(prefix_caching=invalidation == "salt", invalidation=invalidation)
+    if invalidation == "salt":
+        with pytest.raises(RuntimeError, match="every rollout replica failed pause_generation_keep_kv"):
+            asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=1))
+        assert "abort" not in events and "install_tpu_sync_weights" not in events
+    else:
+        asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=1))
+        assert events.index("abort") < events.index("install_tpu_sync_weights") < events.index("resume")
+
+
+@pytest.mark.parametrize(
+    "error,falls_back",
+    [(KeepKVUnsupportedError("keep_kv_across_sync needs vLLM >= 0.32"), True), (RuntimeError("boom"), False)],
+)
+def test_keep_kv_failure_under_salt(fake_tpu_sync, worker_ext, error, falls_back):
+    """Under "salt" only an unsupported keep pause falls back to aborting; any other failure drops the replica (with
+    one replica, none is left and the sync stops)."""
+
+    async def pause(events):
+        events.append("pause_keep_kv")
+        raise error
+
+    manager, events = _keep_kv_setup(worker_ext, pause)
+    manager.replicas[0].config = _rollout_config(invalidation="salt")
+    if falls_back:
+        asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=1))
+        assert events.index("abort") < events.index("install_tpu_sync_weights") < events.index("resume")
+    else:
+        with pytest.raises(RuntimeError, match="every rollout replica failed"):
+            asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=1))
+        assert "install_tpu_sync_weights" not in events
+
+
+def test_abort_failure_under_salt_stops_the_sync(fake_tpu_sync, worker_ext):
+    """Under "salt" the weights must not change while an old-salt request may still be admitted, so a failed abort
+    stops the sync instead of being logged and skipped."""
+    manager, events = _keep_kv_setup(worker_ext)
+    manager.config.engine_kwargs["tpu-sync"]["keep_kv_across_sync"] = False
+    manager.replicas[0].config = _rollout_config(invalidation="salt")
+
+    async def abort_replicas():
+        events.append("abort")
+        raise RuntimeError("Submission gate barrier timed out with 1 admission(s) in flight")
+
+    manager.abort_replicas = abort_replicas
+    # The manager-wide abort fails, the per-replica retry finds no replica that answers, and the error surfaces.
+    with pytest.raises(RuntimeError):
+        asyncio.run(tpu_sync_engine.update_tpu_sync_weights(manager, global_steps=1))
+    assert "install_tpu_sync_weights" not in events
+
+
+@pytest.mark.parametrize("configured", ["unset", None])
+def test_effective_prefix_caching_defaults_to_vllm_default(configured):
+    """An unset or None enable_prefix_caching leaves vLLM's own default, which is on in the v1 engine."""
+    config = _rollout_config(prefix_caching=None)
+    if configured == "unset":
+        del config.enable_prefix_caching
+    assert tpu_sync_engine._effective_prefix_caching(config)
+    disabled = _rollout_config(vllm_kwargs={"no_enable_prefix_caching": True})
+    assert not tpu_sync_engine._effective_prefix_caching(disabled)
+
+
+def test_none_engine_kwargs_override_keeps_the_configured_prefix_caching():
+    """vLLMHttpServer drops None engine_kwargs before merging, so enable_prefix_caching=False with
+    engine_kwargs.vllm={"enable_prefix_caching": None} still serves with --no-enable-prefix-caching."""
+    config = _rollout_config(prefix_caching=False, vllm_kwargs={"enable_prefix_caching": None})
+    assert not tpu_sync_engine._effective_prefix_caching(config)
+
+
+def test_keep_kv_guard_needs_the_replicas(fake_tpu_sync, worker_ext):
+    """A manager without replicas would let the configuration guard pass vacuously; it is refused instead."""
+    manager, events = _keep_kv_setup(worker_ext)
+    manager.replicas = None
+    with pytest.raises(ValueError, match="manager.replicas is None"):
+        tpu_sync_engine._check_salt_and_keep_kv(manager, SimpleNamespace(keep_kv_across_sync=True), 1)
+
+
+def test_salt_abort_drops_a_failing_replica_and_syncs_the_rest(monkeypatch):
+    """With several replicas, one that fails the abort under "salt" is dropped from the sync and from request
+    routing (it keeps its old weights and stops receiving requests); the others continue."""
+    manager, replicas, balancer = _dead_replica_manager(monkeypatch, ["ok", "raise", "ok"])
+    for replica in replicas:
+        replica.config = _rollout_config(invalidation="salt")
+
+    async def manager_abort():
+        raise RuntimeError("Submission gate barrier timed out with 1 admission(s) in flight")
+
+    asyncio.run(
+        tpu_sync_engine._run_on_live_replicas(
+            manager, "abort_all_requests", manager_abort, lambda r, _: r.resume_generation(), 1
+        )
+    )
+    assert balancer.removed == [replicas[1].server_address]
+    assert [index for index, _ in tpu_sync_engine._live_replicas(manager)] == [0, 2]
+
+
+@pytest.mark.parametrize("invalidation,raises", [("salt", True), ("reset", False)])
+def test_salt_drop_fails_if_routing_removal_fails(monkeypatch, invalidation, raises):
+    """Under "salt" a dropped replica that stays in request routing would keep serving its old weights, so a failed
+    load-balancer removal stops the sync; under "reset" it is logged as before."""
+    manager, replicas, balancer = _dead_replica_manager(monkeypatch, ["ok", "raise"])
+    for replica in replicas:
+        replica.config = _rollout_config(invalidation=invalidation)
+
+    def remove(server_ids):
+        raise RuntimeError("load balancer unavailable")
+
+    balancer.remove_servers = SimpleNamespace(remote=remove)
+    call = tpu_sync_engine._call_live_replicas(manager, "abort_all_requests", lambda r, _: r.resume_generation(), 1)
+    if raises:
+        with pytest.raises(RuntimeError, match="could not remove dropped replicas"):
+            asyncio.run(call)
+    else:
+        assert [index for index, _ in asyncio.run(call)] == [0]
+
+
 def _return_after_d2h_setup(worker_ext, **engine_kwargs):
     tp = trainer_ranks = 2
     weights = {"current": _trainer_weights(seed=0)}
@@ -3531,3 +3714,64 @@ def test_qwen3_5_ep_fp8_fused_moe_decode_end_to_end(fake_tpu_sync, worker_ext, s
     )
     with pytest.raises(parity.TPUSyncParityError, match=err_pat):
         asyncio.run(tpu_sync_engine.update_tpu_sync_weights(bad_manager, global_steps=0))
+
+
+class _KeepReplica(_SyncReplica):
+    """A replica stand-in for the keep-pause classification: pauses, hangs, raises, or cannot keep."""
+
+    def __init__(self, rank, mode, invalidation="salt"):
+        super().__init__(rank, mode)
+        self.config = _rollout_config(invalidation=invalidation)
+
+    async def pause_generation_keep_kv(self):
+        self.calls += 1
+        if self.mode == "hang":
+            await asyncio.sleep(60)
+        if self.mode == "raise":
+            raise RuntimeError("EngineDeadError")
+        if self.mode == "unsupported":
+            raise KeepKVUnsupportedError("keep_kv_across_sync needs vLLM >= 0.32")
+        return 2
+
+
+def _keep_manager(monkeypatch, modes, invalidation="salt", routed=True):
+    replicas = [_KeepReplica(rank, mode, invalidation) for rank, mode in enumerate(modes)]
+    balancer = _FakeLoadBalancer()
+    monkeypatch.setattr(tpu_sync_engine, "TPU_SYNC_REPLICA_RPC_TIMEOUT_S", 0.2)
+    addresses = [r.server_address for r in replicas] if routed else []
+    monkeypatch.setattr(tpu_sync_engine, "_rollout_load_balancers", lambda: [(addresses, balancer)] if routed else [])
+    return SimpleNamespace(replicas=replicas), replicas, balancer
+
+
+@pytest.mark.parametrize("failure", ["raise", "hang"])
+def test_salt_keep_pause_drops_a_failing_replica_and_keeps_the_rest(monkeypatch, failure):
+    """Under "salt" a replica whose keep pause fails or times out is dropped (from the sync and from routing), as
+    the abort path does; the other replicas stay paused in keep mode instead of the whole sync stopping."""
+    manager, replicas, balancer = _keep_manager(monkeypatch, ["ok", failure, "ok"])
+    assert asyncio.run(tpu_sync_engine._pause_keeping_kv(manager, 1)) is True
+    assert balancer.removed == [replicas[1].server_address]
+    assert [index for index, _ in tpu_sync_engine._live_replicas(manager)] == [0, 2]
+
+
+def test_keep_pause_unsupported_on_one_replica_aborts_everywhere(monkeypatch):
+    """One replica that cannot keep makes the whole rollout abort; nobody is dropped."""
+    manager, replicas, balancer = _keep_manager(monkeypatch, ["ok", "unsupported"])
+    assert asyncio.run(tpu_sync_engine._pause_keeping_kv(manager, 1)) is False
+    assert balancer.removed == [] and len(tpu_sync_engine._live_replicas(manager)) == 2
+
+
+def test_reset_keep_pause_failure_aborts_as_before(monkeypatch):
+    """Under "reset" any keep-pause failure falls back to aborting, as before."""
+    manager, replicas, balancer = _keep_manager(monkeypatch, ["ok", "raise"], invalidation="reset")
+    assert asyncio.run(tpu_sync_engine._pause_keeping_kv(manager, 1)) is False
+    assert balancer.removed == [] and len(tpu_sync_engine._live_replicas(manager)) == 2
+
+
+def test_salt_drop_fails_closed_when_no_balancer_routes_the_replica(monkeypatch):
+    """With the balancer outside this process (e.g. an LLMServerManager Ray actor), nothing confirms a dropped
+    replica left routing, so under "salt" the drop fails closed."""
+    manager, replicas, balancer = _keep_manager(monkeypatch, ["ok", "raise"], routed=False)
+    with pytest.raises(RuntimeError, match="not found in any rollout load balancer"):
+        asyncio.run(tpu_sync_engine._pause_keeping_kv(manager, 1))
+    # The replica that did pause is resumed before the error propagates (pause + resume), not left frozen.
+    assert replicas[0].calls == 2
